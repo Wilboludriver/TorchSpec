@@ -758,6 +758,82 @@ class TestTrainerActorDispatch(unittest.TestCase):
         self.assertNotIsInstance(config, DFlashConfig)
 
 
+class TestExternalDFlashCheckpointLoading(unittest.TestCase):
+    """Verify external HF DFlash draft configs and weights can initialize TorchSpec models."""
+
+    def test_external_qwen3_dflash_config_normalized(self):
+        from torchspec.models.draft.auto import AutoDraftModelConfig
+
+        config = AutoDraftModelConfig.from_dict(
+            {
+                "architectures": ["DFlashDraftModel"],
+                "model_type": "qwen3",
+                "hidden_size": 64,
+                "intermediate_size": 256,
+                "num_hidden_layers": 5,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 128,
+                "num_target_layers": 36,
+                "dflash_config": {
+                    "target_layer_ids": [1, 9, 17, 25, 33],
+                    "mask_token_id": 127,
+                },
+            }
+        )
+
+        self.assertIsInstance(config, DFlashConfig)
+        self.assertEqual(config.model_type, "dflash")
+        self.assertEqual(config.num_target_layers, 5)
+        self.assertEqual(config.target_num_hidden_layers, 36)
+        self.assertEqual(config.target_hidden_size, 64)
+        self.assertEqual(config.target_layer_ids, [1, 9, 17, 25, 33])
+        self.assertEqual(config.mask_token_id, 127)
+
+    def test_load_dflash_weights_remaps_external_keys(self):
+        import tempfile
+
+        from safetensors.torch import save_file
+
+        torch.manual_seed(42)
+        config = _make_config(
+            H=32,
+            intermediate=64,
+            num_layers=1,
+            num_heads=4,
+            num_kv_heads=2,
+            V=64,
+            num_target_layers=2,
+            target_hidden_size=32,
+        )
+        source = DFlashDraftModel(config).to(dtype=torch.float32)
+        external_state = {}
+        for key, tensor in source.state_dict().items():
+            if key == "embed_tokens.weight":
+                continue
+            external_key = {
+                "context_proj.weight": "fc.weight",
+                "context_norm.weight": "hidden_norm.weight",
+                "final_norm.weight": "norm.weight",
+            }.get(key, key)
+            external_state[external_key] = tensor.detach().clone()
+
+        target = DFlashDraftModel(config).to(dtype=torch.float32)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = f"{tmpdir}/model.safetensors"
+            save_file(external_state, ckpt_path)
+            stats = target.load_dflash_weights(ckpt_path)
+
+        self.assertGreater(stats["copied"], 0)
+        torch.testing.assert_close(target.context_proj.weight, source.context_proj.weight)
+        torch.testing.assert_close(target.context_norm.weight, source.context_norm.weight)
+        torch.testing.assert_close(target.final_norm.weight, source.final_norm.weight)
+        torch.testing.assert_close(
+            target.layers[0].self_attn.q_proj.weight,
+            source.layers[0].self_attn.q_proj.weight,
+        )
+
+
 class TestTargetModelGeneralization(unittest.TestCase):
     """Verify that eagle3_target_model supports configurable layer counts."""
 

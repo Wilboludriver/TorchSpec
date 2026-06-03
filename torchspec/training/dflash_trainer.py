@@ -99,6 +99,8 @@ class DFlashTrainer(Trainer):
                 )
                 config.target_num_hidden_layers = target_config.num_hidden_layers
 
+            self.num_target_layers = getattr(config, "num_target_layers", self.num_target_layers)
+            self.block_size = getattr(config, "block_size", self.block_size)
             draft_model = DFlashDraftModel(config)
 
         if dist.get_rank() == 0:
@@ -106,6 +108,14 @@ class DFlashTrainer(Trainer):
                 target_model_path,
                 embedding_key=getattr(self.args, "embedding_key", "model.embed_tokens.weight"),
             )
+            draft_init_path = getattr(self.args, "draft_model_init_path", None)
+            if draft_init_path:
+                load_stats = draft_model.load_dflash_weights(draft_init_path)
+                logger.info(
+                    f"[Rank 0] Loaded DFlash draft weights from {draft_init_path}: "
+                    f"copied={load_stats['copied']}, skipped={load_stats['skipped']}, "
+                    f"missing={load_stats['missing']}"
+                )
 
         draft_model.freeze_embedding()
         draft_model = draft_model.to(torch.bfloat16)

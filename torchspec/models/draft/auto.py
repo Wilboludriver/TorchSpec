@@ -79,6 +79,32 @@ class AutoDraftModelConfig:
         "DFlashDraftModel": DFlashConfig,
     }
 
+    @staticmethod
+    def _normalize_dflash_config(config: dict) -> dict:
+        """Normalize external HF DFlash configs to TorchSpec's DFlashConfig schema."""
+        config = dict(config)
+        dflash_config = config.get("dflash_config") or {}
+        target_layer_ids = dflash_config.get("target_layer_ids") or config.get("target_layer_ids")
+
+        if target_layer_ids is not None:
+            original_num_target_layers = config.get("num_target_layers")
+            config["target_layer_ids"] = list(target_layer_ids)
+            config["num_target_layers"] = len(target_layer_ids)
+            if original_num_target_layers is not None:
+                config.setdefault("target_num_hidden_layers", original_num_target_layers)
+
+        if "mask_token_id" not in config and "mask_token_id" in dflash_config:
+            config["mask_token_id"] = dflash_config["mask_token_id"]
+
+        if "target_hidden_size" not in config or config["target_hidden_size"] is None:
+            config["target_hidden_size"] = config.get("hidden_size")
+
+        if "target_num_hidden_layers" not in config or config["target_num_hidden_layers"] is None:
+            config["target_num_hidden_layers"] = config.get("num_target_layers")
+
+        config["model_type"] = "dflash"
+        return config
+
     @classmethod
     def from_dict(cls, config: dict):
         config = dict(config)
@@ -100,6 +126,9 @@ class AutoDraftModelConfig:
         if architecture not in cls._config_mapping:
             raise ValueError(f"Architecture {architecture} not supported")
 
+        if architecture == "DFlashDraftModel":
+            config = cls._normalize_dflash_config(config)
+
         if "draft_vocab_size" not in config or config["draft_vocab_size"] is None:
             config["draft_vocab_size"] = config.get("vocab_size", None)
 
@@ -107,6 +136,8 @@ class AutoDraftModelConfig:
 
     @classmethod
     def from_file(cls, config_path: str):
+        if os.path.isdir(config_path):
+            config_path = os.path.join(config_path, "config.json")
         with open(config_path, "r") as f:
             config = json.load(f)
         return cls.from_dict(config)

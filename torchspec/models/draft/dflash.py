@@ -27,6 +27,7 @@ Architecture overview:
   - Shared embedding and LM head from target model (frozen)
 """
 
+import glob
 import json
 import os
 from typing import List, Optional, Tuple
@@ -444,6 +445,95 @@ class DFlashDraftModel(PreTrainedModel):
 
     def freeze_embedding(self) -> None:
         self.embed_tokens.weight.requires_grad = False
+
+    @staticmethod
+    def _remap_external_state_key(key: str) -> str:
+        if key == "fc.weight":
+            return "context_proj.weight"
+        if key == "hidden_norm.weight":
+            return "context_norm.weight"
+        if key == "norm.weight":
+            return "final_norm.weight"
+        return key
+
+    @staticmethod
+    def _load_safetensors_file(path: str) -> dict[str, torch.Tensor]:
+        state_dict = {}
+        with safe_open(path, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                state_dict[key] = f.get_tensor(key)
+        return state_dict
+
+    @classmethod
+    def _load_state_dict_from_path(cls, model_path: str) -> dict[str, torch.Tensor]:
+        if os.path.isdir(model_path):
+            index_paths = glob.glob(os.path.join(model_path, "*.index.json"))
+            if index_paths:
+                with open(index_paths[0], "r") as f:
+                    index_json = json.load(f)
+                state_dict = {}
+                loaded_files = set(index_json.get("weight_map", {}).values())
+                for filename in loaded_files:
+                    ckpt_path = os.path.join(model_path, filename)
+                    if filename.endswith(".safetensors"):
+                        state_dict.update(cls._load_safetensors_file(ckpt_path))
+                    else:
+                        state_dict.update(
+                            torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                        )
+                return state_dict
+
+            safetensors_path = os.path.join(model_path, "model.safetensors")
+            if os.path.exists(safetensors_path):
+                return cls._load_safetensors_file(safetensors_path)
+
+            pytorch_path = os.path.join(model_path, "pytorch_model.bin")
+            if os.path.exists(pytorch_path):
+                return torch.load(pytorch_path, map_location="cpu", weights_only=True)
+
+            raise FileNotFoundError(
+                f"No *.index.json, model.safetensors or pytorch_model.bin found in {model_path}"
+            )
+
+        if model_path.endswith(".safetensors"):
+            return cls._load_safetensors_file(model_path)
+        return torch.load(model_path, map_location="cpu", weights_only=True)
+
+    @torch.no_grad()
+    def load_dflash_weights(self, model_path: str, strict: bool = True) -> dict[str, int]:
+        """Load external DFlash draft weights, allowing HF key names used by z-lab ckpts."""
+        raw_state = self._load_state_dict_from_path(model_path)
+        remapped_state = {
+            self._remap_external_state_key(key): value for key, value in raw_state.items()
+        }
+        own_state = self.state_dict()
+        allowed_missing = {"embed_tokens.weight"}
+        copied = 0
+        skipped = 0
+
+        unexpected = sorted(key for key in remapped_state if key not in own_state)
+        if unexpected and strict:
+            raise RuntimeError(f"Unexpected DFlash checkpoint keys: {unexpected[:20]}")
+
+        for key, tensor in remapped_state.items():
+            if key not in own_state:
+                skipped += 1
+                continue
+            target = own_state[key]
+            if tuple(tensor.shape) != tuple(target.shape):
+                raise RuntimeError(
+                    f"Shape mismatch for {key}: checkpoint {tuple(tensor.shape)} "
+                    f"!= model {tuple(target.shape)}"
+                )
+            target.copy_(tensor.to(dtype=target.dtype))
+            copied += 1
+
+        missing = sorted(key for key in own_state if key not in remapped_state)
+        disallowed_missing = [key for key in missing if key not in allowed_missing]
+        if disallowed_missing and strict:
+            raise RuntimeError(f"Missing DFlash checkpoint keys: {disallowed_missing[:20]}")
+
+        return {"copied": copied, "skipped": skipped, "missing": len(missing)}
 
     @torch.no_grad()
     def load_embedding(
