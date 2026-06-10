@@ -81,6 +81,7 @@ def _tokenize_single(args):
         return_formatted_text=True,
         last_turn_loss_only=_resolve_last_turn_loss_only(messages),
         min_loss_tokens=_worker_state.get("min_loss_tokens", 0),
+        skip_min_loss_token_filter=train_with_decode,
     )
     if not processed["input_ids"]:
         return None

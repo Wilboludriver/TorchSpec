@@ -198,6 +198,8 @@ class SglDecodeEngineMixin:
             "max_new_tokens": max_new_tokens,
             "min_new_tokens": min_new_tokens,
         }
+        if getattr(self.args, "decode_ignore_eos", False):
+            sampling_params["ignore_eos"] = True
         stop_token_ids = getattr(self.args, "decode_stop_token_ids", None)
         if stop_token_ids:
             sampling_params["stop_token_ids"] = list(stop_token_ids)
@@ -338,7 +340,9 @@ class SglDecodeEngineMixin:
                 )
                 continue
 
-            seq_len = prompt_tokens + completion_tokens - 1
+            # In decode mode, only prompt tokens are prefill-stored in Mooncake.
+            # Completion tokens are generated autoregressively and are NOT stored.
+            seq_len = prompt_tokens
             logger.debug(
                 f"SglEngine rank {self.rank}: decode mode - "
                 f"prompt={prompt_tokens}, completion={completion_tokens}, "
@@ -353,6 +357,10 @@ class SglDecodeEngineMixin:
 
             # Build loss mask: skip prompt tokens, compute loss on completion tokens.
             # The -1 accounts for next-token prediction (last token has no target).
+            # NOTE: Currently only prompt input_ids are stored in Mooncake.
+            # To enable training on completion tokens, we need to also store the
+            # generated output_ids[:-1] in Mooncake and pass them to the trainer.
+            # TODO: extend input_ids in Mooncake with generated completion tokens.
             if completion_tokens > 0:
                 loss_mask = serialize_packed_loss_mask([prompt_tokens, completion_tokens - 1])
             else:
@@ -363,6 +371,7 @@ class SglDecodeEngineMixin:
                 "tensor_shapes": tensor_shapes,
                 "tensor_dtypes": self._get_tensor_dtypes(),
                 "packed_loss_mask": loss_mask,
+                "metadata": {"output_ids": output_ids, "prompt_tokens": prompt_tokens},
             }
             if getattr(self.args, "attention_backend", None) == "usp":
                 output_dict["metadata"] = {"usp_sharded": True}

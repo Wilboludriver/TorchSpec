@@ -100,6 +100,7 @@ def preprocess_conversations(
     return_formatted_text: bool = False,
     last_turn_loss_only: bool = False,
     min_loss_tokens: int = 0,  # DFlash: skip sequences with too few supervised tokens for anchor sampling
+    skip_min_loss_token_filter: bool = False,
     **kwargs,
 ) -> Dict[str, List]:
     """
@@ -162,10 +163,13 @@ def preprocess_conversations(
             last_turn_only=last_turn_loss_only,
         )
 
-        # Skip sequences with insufficient supervised tokens. For DFlash, anchor
-        # sampling needs enough valid positions; sequences with near-zero loss_mask
-        # produce zero gradients and waste training compute.
-        if loss_mask.sum() < max(1, min_loss_tokens):
+        # Skip sequences with insufficient supervised tokens. In train-with-decode
+        # mode, prompt-only inputs intentionally have a zero pre-decode loss mask;
+        # the completion loss mask is rebuilt from generated tokens after inference.
+        if (
+            not skip_min_loss_token_filter
+            and loss_mask.sum() < max(1, min_loss_tokens)
+        ):
             continue
 
         results["input_ids"].append(input_ids[None, :])

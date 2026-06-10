@@ -426,8 +426,10 @@ index 0b26be6c6..babcbcb36 100644
              mamba_track_indices=self.mamba_track_indices,
              mamba_track_mask=self.mamba_track_mask,
              mamba_track_seqlens=self.mamba_track_seqlens,
-+            has_spec_training=self.spec_training_info is not None,
-         )
++            has_spec_training=self.spec_training_info is not None and not any(
++                req.sampling_params.max_new_tokens > 0 for req in self.reqs
++            ),
+ )
  
      def copy(self):
 @@ -2419,6 +2467,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):

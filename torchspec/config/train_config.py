@@ -162,6 +162,7 @@ class DecodeConfig:
     max_new_tokens: int = 512
     min_new_tokens: int = 2
     stop_token_ids: Optional[list[int]] = None
+    ignore_eos: bool = False
     max_running_requests: Optional[int] = None
     speculative_algorithm: Optional[str] = None
     speculative_draft_model_path: Optional[str] = None

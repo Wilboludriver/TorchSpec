@@ -158,6 +158,18 @@ class MooncakeDataset(IterableDataset):
             # Preserves pinned memory for async H2D via non_blocking=True.
             result = dict(tensor_dict)
 
+        # In decode mode, input_ids stored in Mooncake are only prompt tokens.
+        # Extend them with the generated output_ids (from metadata) so that
+        # input_ids length matches the packed_loss_mask.
+        metadata = sample.metadata or {}
+        if "output_ids" in metadata:
+            output_ids = metadata["output_ids"]
+            if output_ids and "input_ids" in result:
+                prompt_ids = result["input_ids"]
+                ext_ids = torch.tensor(output_ids[:-1], dtype=prompt_ids.dtype,
+                                       device=prompt_ids.device)
+                result["input_ids"] = torch.cat([prompt_ids, ext_ids])
+
         self._cleanup_mooncake_data(sample)
         if sample.packed_loss_mask is not None:
             result["packed_loss_mask"] = sample.packed_loss_mask
