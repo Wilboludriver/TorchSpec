@@ -106,26 +106,38 @@ class SglDecodeEngineMixin:
                 lengths.append(int(ids.numel()))
             return lengths
 
+        prompt_ids = self._decode_prompt_token_ids(formatted_prompts or [])
+        return [len(ids) if ids is not None else None for ids in prompt_ids]
+
+    def _decode_prompt_token_ids(self, formatted_prompts: list[str]) -> list[list[int] | None]:
         tokenizer_manager = getattr(self._engine, "tokenizer_manager", None)
         tokenizer = getattr(tokenizer_manager, "tokenizer", None)
         if tokenizer is None or not hasattr(tokenizer, "encode"):
-            return [None for _ in formatted_prompts or []]
+            return [None for _ in formatted_prompts]
 
-        lengths = []
-        for prompt in formatted_prompts or []:
+        prompt_token_ids = []
+        for prompt in formatted_prompts:
             try:
                 try:
                     token_ids = tokenizer.encode(prompt, add_special_tokens=False)
                 except TypeError:
                     token_ids = tokenizer.encode(prompt)
-                lengths.append(len(token_ids))
+                prompt_token_ids.append(list(token_ids))
             except Exception as exc:
                 logger.warning(
                     f"SglEngine rank {self.rank}: failed to estimate prompt token "
                     f"length before decode ({exc!r}); letting SGLang tokenize it."
                 )
-                lengths.append(None)
-        return lengths
+                prompt_token_ids.append(None)
+        return prompt_token_ids
+
+    def _effective_prefill_max_input_len(self) -> int | None:
+        tokenizer_manager = getattr(self._engine, "tokenizer_manager", None)
+        max_req_input_len = getattr(tokenizer_manager, "max_req_input_len", None)
+        if isinstance(max_req_input_len, int) and max_req_input_len > 1:
+            # SGLang auto-truncates when len(origin_input_ids) >= max_req_input_len.
+            return max_req_input_len - 1
+        return None
 
     def generate_with_decode(
         self,
@@ -247,15 +259,23 @@ class SglDecodeEngineMixin:
 
         if use_prompts:
             active_formatted_prompts = [formatted_prompts[i] for i in active_indices]
+            active_prompt_token_ids = self._decode_prompt_token_ids(active_formatted_prompts)
+            if any(ids is None for ids in active_prompt_token_ids):
+                raise RuntimeError(
+                    f"SglEngine rank {self.rank}: tokenizer is required to rebuild "
+                    "prompt+completion input_ids for train_with_decode."
+                )
             logger.debug(
                 f"SglEngine rank {self.rank}: decode prompt mode processing data_ids={active_data_ids}, "
                 f"num_prompts={len(active_formatted_prompts)}"
             )
             engine_kwargs = {
                 "prompt": active_formatted_prompts,
-                "spec_training_data_id": active_data_ids,
                 "sampling_params": sampling_params,
-                "return_hidden_states": True,
+                # Decode first without spec_training_data_id so SGLang does not
+                # write prompt-only tensors to Mooncake. A second prefill-only
+                # pass stores prompt+completion[:-1] below.
+                "return_hidden_states": False,
             }
         else:
             input_ids_list_of_lists = []
@@ -267,22 +287,19 @@ class SglDecodeEngineMixin:
                     raise ValueError(f"Unexpected input_ids shape: {ids.shape}")
                 input_ids_list_of_lists.append(ids.tolist())
 
-            active_packed_loss_mask_list = (
-                [packed_loss_mask_list[i] for i in active_indices]
-                if packed_loss_mask_list is not None
-                else None
-            )
             logger.debug(
                 f"SglEngine rank {self.rank}: decode mode processing data_ids={active_data_ids}, "
                 f"shapes: {[len(ids) for ids in input_ids_list_of_lists]}"
             )
             engine_kwargs = {
                 "input_ids": input_ids_list_of_lists,
-                "spec_training_data_id": active_data_ids,
-                "packed_loss_mask": active_packed_loss_mask_list,
                 "sampling_params": sampling_params,
-                "return_hidden_states": True,
+                # Decode first without spec_training_data_id so SGLang does not
+                # write prompt-only tensors to Mooncake. A second prefill-only
+                # pass stores prompt+completion[:-1] below.
+                "return_hidden_states": False,
             }
+            active_prompt_token_ids = input_ids_list_of_lists
 
         image_data = self._extract_image_data(active_multimodal_inputs)
         if image_data is not None:
@@ -295,18 +312,19 @@ class SglDecodeEngineMixin:
                 f"results from SGLang, got {len(results)}"
             )
 
-        # IMPORTANT: Must produce exactly one output per input result to match
-        # the zip(entries, outputs, strict=True) in the inference manager.
+        # The first decode call intentionally does not write Mooncake. Build full
+        # prompt+completion[:-1] sequences, then run a prefill-only spec-training
+        # pass so Mooncake contains exactly the tensors consumed by DFlash.
+        prefill_input_ids: list[list[int]] = []
+        prefill_data_ids: list[str] = []
+        prefill_loss_masks: list[str] = []
+        prefill_output_slots: list[int] = []
+        prefill_decode_meta: list[dict[str, Any]] = []
+        prefill_image_data: list[Any] | None = [] if image_data is not None else None
+        prefill_max_input_len = self._effective_prefill_max_input_len()
+
         for result_index, result in enumerate(results):
             i = active_indices[result_index]
-            store_keys = result["meta_info"].get("spec_training_mooncake_store_keys", [])
-            if not store_keys:
-                logger.warning(
-                    f"SglEngine rank {self.rank}: No mooncake keys returned for "
-                    f"data_id={active_data_ids[result_index]}, skipping this sample."
-                )
-                continue
-
             meta_info = result["meta_info"]
             if "e2e_latency" in meta_info:
                 metrics_msg = (
@@ -319,7 +337,6 @@ class SglDecodeEngineMixin:
                     metrics_msg += f", spec_accept_length={meta_info['spec_accept_length']:.2f}"
                 logger.debug(metrics_msg)
 
-            key = store_keys[0]
             prompt_tokens = meta_info.get("prompt_tokens", 0)
             completion_tokens = meta_info.get("completion_tokens", 0)
             output_ids = result.get("output_ids", [])
@@ -340,53 +357,150 @@ class SglDecodeEngineMixin:
                 )
                 continue
 
-            # In decode mode, only prompt tokens are prefill-stored in Mooncake.
-            # Completion tokens are generated autoregressively and are NOT stored.
-            seq_len = prompt_tokens
+            prompt_ids = active_prompt_token_ids[result_index]
+            if prompt_ids is None:
+                raise RuntimeError(
+                    f"SglEngine rank {self.rank}: missing prompt token ids for "
+                    f"data_id={active_data_ids[result_index]}"
+                )
+            if prompt_tokens and prompt_tokens != len(prompt_ids):
+                logger.warning(
+                    f"SglEngine rank {self.rank}: prompt_tokens meta ({prompt_tokens}) "
+                    f"differs from tokenizer length ({len(prompt_ids)}) for "
+                    f"data_id={active_data_ids[result_index]}; using tokenizer length."
+                )
+
+            prompt_len = len(prompt_ids)
+            completion_ids_for_training = list(output_ids[:-1])
+            if not completion_ids_for_training:
+                logger.warning(
+                    f"SglEngine rank {self.rank}: no trainable completion tokens for "
+                    f"data_id={active_data_ids[result_index]}, output_ids={output_ids}, "
+                    "dropping sample."
+                )
+                continue
+
+            if prefill_max_input_len is not None:
+                max_completion_len = prefill_max_input_len - prompt_len
+                if max_completion_len <= 0:
+                    logger.warning(
+                        f"SglEngine rank {self.rank}: dropping data_id="
+                        f"{active_data_ids[result_index]} because prompt_len={prompt_len} "
+                        f"leaves no room under SGLang max_req_input_len-1="
+                        f"{prefill_max_input_len}."
+                    )
+                    continue
+                if len(completion_ids_for_training) > max_completion_len:
+                    logger.warning(
+                        f"SglEngine rank {self.rank}: truncating trainable completion "
+                        f"for data_id={active_data_ids[result_index]} from "
+                        f"{len(completion_ids_for_training)} to {max_completion_len} "
+                        f"tokens to avoid SGLang prefill truncation "
+                        f"(prompt_len={prompt_len}, max_prefill={prefill_max_input_len})."
+                    )
+                    completion_ids_for_training = completion_ids_for_training[:max_completion_len]
+
+            full_input_ids = list(prompt_ids) + completion_ids_for_training
+            seq_len = len(full_input_ids)
+            loss_mask = serialize_packed_loss_mask(
+                [prompt_len, len(completion_ids_for_training)]
+            )
             logger.debug(
                 f"SglEngine rank {self.rank}: decode mode - "
-                f"prompt={prompt_tokens}, completion={completion_tokens}, "
+                f"prompt={prompt_len}, completion={completion_tokens}, "
                 f"seq_len={seq_len}"
             )
 
-            tensor_shapes = self._get_tensor_shapes(seq_len)
-            logger.debug(
-                f"SglEngine rank {self.rank}: mooncake_key={key}, seq_len={seq_len}, "
-                f"tensor_shapes={tensor_shapes}"
-            )
-
-            # Build loss mask: skip prompt tokens, compute loss on completion tokens.
-            # The -1 accounts for next-token prediction (last token has no target).
-            # NOTE: Currently only prompt input_ids are stored in Mooncake.
-            # To enable training on completion tokens, we need to also store the
-            # generated output_ids[:-1] in Mooncake and pass them to the trainer.
-            # TODO: extend input_ids in Mooncake with generated completion tokens.
-            if completion_tokens > 0:
-                loss_mask = serialize_packed_loss_mask([prompt_tokens, completion_tokens - 1])
-            else:
-                loss_mask = serialize_packed_loss_mask([prompt_tokens])
-
-            output_dict = {
-                "mooncake_key": key,
-                "tensor_shapes": tensor_shapes,
-                "tensor_dtypes": self._get_tensor_dtypes(),
-                "packed_loss_mask": loss_mask,
-                "metadata": {"output_ids": output_ids, "prompt_tokens": prompt_tokens},
+            prefill_input_ids.append(full_input_ids)
+            prefill_data_ids.append(active_data_ids[result_index])
+            prefill_loss_masks.append(loss_mask)
+            prefill_output_slots.append(i)
+            decode_meta = {
+                "output_ids": output_ids,
+                "prompt_tokens": prompt_len,
+                "completion_tokens": completion_tokens,
+                "seq_len": seq_len,
             }
-            if getattr(self.args, "attention_backend", None) == "usp":
-                output_dict["metadata"] = {"usp_sharded": True}
-
-            # Add performance metrics if available (for wandb logging)
-            _METRIC_KEYS = (
+            for metric_key in (
                 "e2e_latency",
                 "spec_accept_rate",
                 "spec_accept_length",
                 "prompt_tokens",
                 "completion_tokens",
-            )
-            output_dict.update({k: meta_info[k] for k in _METRIC_KEYS if k in meta_info})
+            ):
+                if metric_key in meta_info:
+                    decode_meta[metric_key] = meta_info[metric_key]
+            prefill_decode_meta.append(decode_meta)
+            if prefill_image_data is not None:
+                prefill_image_data.append(image_data[result_index])
 
-            outputs[i] = output_dict
+        if prefill_input_ids:
+            prefill_kwargs = {
+                "input_ids": prefill_input_ids,
+                "spec_training_data_id": prefill_data_ids,
+                "packed_loss_mask": prefill_loss_masks,
+                "sampling_params": {"max_new_tokens": 0},
+                "return_hidden_states": True,
+            }
+            if prefill_image_data is not None:
+                prefill_kwargs["image_data"] = prefill_image_data
+
+            logger.info(
+                f"SglEngine rank {self.rank}: prefill storing decode completions "
+                f"for data_ids={prefill_data_ids}, "
+                f"seq_lengths={[len(ids) for ids in prefill_input_ids]}"
+            )
+            prefill_results = self._engine.generate(**prefill_kwargs)
+            if len(prefill_results) != len(prefill_input_ids):
+                raise RuntimeError(
+                    f"SglEngine rank {self.rank}: prefill expected "
+                    f"{len(prefill_input_ids)} results, got {len(prefill_results)}"
+                )
+
+            for prefill_index, prefill_result in enumerate(prefill_results):
+                store_keys = prefill_result["meta_info"].get(
+                    "spec_training_mooncake_store_keys", []
+                )
+                if not store_keys:
+                    logger.warning(
+                        f"SglEngine rank {self.rank}: No mooncake keys returned for "
+                        f"data_id={prefill_data_ids[prefill_index]}, skipping this sample."
+                    )
+                    continue
+
+                key = store_keys[0]
+                seq_len = len(prefill_input_ids[prefill_index])
+                tensor_shapes = self._get_tensor_shapes(seq_len)
+                logger.info(
+                    f"SglEngine rank {self.rank}: mooncake_key={key}, seq_len={seq_len}, "
+                    f"tensor_shapes={tensor_shapes}"
+                )
+
+                metadata = dict(prefill_decode_meta[prefill_index])
+                output_dict = {
+                    "mooncake_key": key,
+                    "tensor_shapes": tensor_shapes,
+                    "tensor_dtypes": self._get_tensor_dtypes(),
+                    "packed_loss_mask": prefill_loss_masks[prefill_index],
+                    "metadata": metadata,
+                }
+                if getattr(self.args, "attention_backend", None) == "usp":
+                    output_dict["metadata"] = {
+                        **metadata,
+                        "usp_sharded": True,
+                    }
+
+                for metric_key in (
+                    "e2e_latency",
+                    "spec_accept_rate",
+                    "spec_accept_length",
+                    "prompt_tokens",
+                    "completion_tokens",
+                ):
+                    if metric_key in metadata:
+                        output_dict[metric_key] = metadata[metric_key]
+
+                outputs[prefill_output_slots[prefill_index]] = output_dict
 
         accepted_count = sum(output is not None for output in outputs)
         logger.debug(
